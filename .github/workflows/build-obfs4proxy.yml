@@ -1,0 +1,67 @@
+name: Build obfs4proxy (arm64-v8a)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-obfs4proxy.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Build obfs4proxy for Android arm64 (pure Go, PIE)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Yawning/obfs4.git src
+          cd src
+          git fetch --depth 1 origin c3e2d44b1033e03645cc971565175e56d86a8200
+          git checkout -q FETCH_HEAD
+          mkdir -p ../out/artifact ../out/verify
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 \
+            go build -trimpath -buildmode=pie -ldflags="-s -w -buildid=" \
+            -o ../out/artifact/libobfs4proxy.so ./obfs4proxy
+          ls -la ../out/artifact/libobfs4proxy.so
+
+      - name: Verify and hash
+        run: |
+          set -euo pipefail
+          cd out
+          {
+            echo "== file =="
+            file artifact/libobfs4proxy.so
+            echo
+            echo "== ELF header =="
+            readelf -h artifact/libobfs4proxy.so | grep -E 'Class:|Data:|Machine:|Type:'
+            echo
+            echo "== Program headers (PT_INTERP) =="
+            readelf -l artifact/libobfs4proxy.so
+            echo
+            echo "== Dynamic section =="
+            readelf -d artifact/libobfs4proxy.so || true
+            echo
+            echo "== Go build info =="
+            go version -m artifact/libobfs4proxy.so
+          } | tee verify/verify.txt
+          readelf -h artifact/libobfs4proxy.so | grep -q 'AArch64'
+          readelf -l artifact/libobfs4proxy.so | grep -q 'Requesting program interpreter: /system/bin/linker64'
+          ! readelf -l artifact/libobfs4proxy.so | grep -q 'ld-linux'
+          sha256sum artifact/libobfs4proxy.so > artifact/libobfs4proxy.so.sha256
+          cat artifact/libobfs4proxy.so.sha256
+
+      - name: Upload obfs4proxy (arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: obfs4proxy-arm64
+          path: out/
+          if-no-files-found: error
