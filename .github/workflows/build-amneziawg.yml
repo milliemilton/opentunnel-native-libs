@@ -1,0 +1,133 @@
+name: Build AmneziaWG tunnel AAR (arm64-v8a)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-amneziawg.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages (platform 36, build-tools 36, NDK r26b, CMake 3.22.1)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Clone amneziawg-android v3.1.20260814 and rename native libs to awg-*
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v3.1.20260814 https://github.com/amnezia-vpn/amneziawg-android.git src
+          cd src
+          git submodule update --init --recursive --depth 1
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1) Gradle: rename CMake targets + restrict ABI to arm64-v8a
+          p = Path('tunnel/build.gradle.kts')
+          s = p.read_text()
+          old = 'targets("libwg-go.so", "libwg.so", "libwg-quick.so")'
+          assert s.count(old) == 1, 'CMake targets line not found'
+          s = s.replace(old, 'targets("libawg-go.so", "libawg.so", "libawg-quick.so")')
+          anchor = '    namespace = "${pkg}.tunnel"\n'
+          assert s.count(anchor) == 1, 'namespace anchor not found'
+          s = s.replace(anchor, anchor + '    defaultConfig {\n        ndk {\n            abiFilters.add("arm64-v8a")\n        }\n    }\n')
+          p.write_text(s)
+
+          # 2) CMake: rename executable/custom targets and outputs
+          p = Path('tunnel/tools/CMakeLists.txt')
+          s = p.read_text()
+          s2 = (s.replace('libwg-quick.so', 'libawg-quick.so')
+                  .replace('libwg-go.so', 'libawg-go.so')
+                  .replace('libwg.so', 'libawg.so'))
+          assert s2 != s, 'CMakeLists had no libwg targets'
+          p.write_text(s2)
+
+          # 3) libwg-go Makefile: rename output + SONAME
+          p = Path('tunnel/tools/libwg-go/Makefile')
+          s = p.read_text()
+          assert 'libwg-go.so' in s, 'Makefile has no libwg-go.so'
+          p.write_text(s.replace('libwg-go.so', 'libawg-go.so'))
+
+          # 4) Java loader: load awg-go instead of wg-go
+          p = Path('tunnel/src/main/java/org/amnezia/awg/backend/GoBackend.java')
+          s = p.read_text()
+          old = 'SharedLibraryLoader.loadSharedLibrary(context, "wg-go");'
+          assert s.count(old) == 1, 'loadSharedLibrary(wg-go) not found'
+          p.write_text(s.replace(old, 'SharedLibraryLoader.loadSharedLibrary(context, "awg-go");'))
+          print('Patched amneziawg-android: libwg-go.so -> libawg-go.so, libwg.so -> libawg.so, libwg-quick.so -> libawg-quick.so, arm64-v8a only')
+          PY
+          grep -rn 'libawg\|"awg-go"\|abiFilters' tunnel/build.gradle.kts tunnel/tools/CMakeLists.txt tunnel/tools/libwg-go/Makefile tunnel/src/main/java/org/amnezia/awg/backend/GoBackend.java
+
+      - name: Build :tunnel release AAR (arm64-v8a, package com.opentunnel.app)
+        working-directory: src
+        env:
+          ANDROID_PACKAGE_NAME: com.opentunnel.app
+          GOTOOLCHAIN: auto
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :tunnel:assembleRelease
+
+      - name: Verify and stage artifacts
+        run: |
+          set -euo pipefail
+          AAR=src/tunnel/build/outputs/aar/tunnel-release.aar
+          test -f "$AAR"
+          mkdir -p out/artifact out/verify
+          cp "$AAR" out/artifact/tunnel-release.aar
+          cd out/verify
+          python3 -c "import zipfile; z=zipfile.ZipFile('../artifact/tunnel-release.aar'); print('\n'.join(z.namelist())); z.extractall('aar')"
+          {
+            echo "== AAR entries =="
+            find aar -maxdepth 4 -type f | sort
+            echo
+            echo "== ABI dirs under jni/ =="
+            find aar/jni -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort
+            echo
+            echo "== ELF headers =="
+            for f in aar/jni/arm64-v8a/*.so; do
+              echo "--- $f"
+              file "$f"
+              readelf -h "$f" | grep -E 'Class:|Machine:|Type:'
+              readelf -d "$f" | grep -E 'SONAME|NEEDED' || true
+            done
+            echo
+            echo "== JNI exports (libawg-go.so) =="
+            readelf --dyn-syms -W aar/jni/arm64-v8a/libawg-go.so | grep 'Java_org_amnezia_awg_GoBackend' || true
+            echo
+            echo "== classes.jar check =="
+            python3 -c "import zipfile; z=zipfile.ZipFile('aar/classes.jar'); print([n for n in z.namelist() if 'org/amnezia/awg/GoBackend' in n])"
+          } | tee verify.txt
+          cd ../artifact
+          sha256sum tunnel-release.aar | tee tunnel-release.aar.sha256
+          # sanity assertions
+          test -f ../verify/aar/jni/arm64-v8a/libawg-go.so
+          test -f ../verify/aar/jni/arm64-v8a/libawg.so
+          test -f ../verify/aar/jni/arm64-v8a/libawg-quick.so
+          test "$(find ../verify/aar/jni -mindepth 1 -maxdepth 1 -type d | wc -l)" = "1"
+          test "$(find ../verify/aar/jni -mindepth 1 -maxdepth 1 -type d -printf '%f')" = "arm64-v8a"
+          file ../verify/aar/jni/arm64-v8a/libawg-go.so | grep -q 'ARM aarch64'
+          readelf -d ../verify/aar/jni/arm64-v8a/libawg-go.so | grep -q 'libawg-go.so'
+
+      - name: Upload AmneziaWG tunnel AAR (arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: amneziawg-tunnel-arm64
+          path: out/
+          if-no-files-found: error
