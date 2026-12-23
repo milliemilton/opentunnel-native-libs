@@ -1,0 +1,139 @@
+name: Build OpenVPN 2 + XOR scramble (arm64-v8a executable)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-openvpn-xor.yml'
+      - '.github/patches/xorpatch-schwabe-2.8.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout workflow repo (xorpatch)
+        uses: actions/checkout@v4
+        with:
+          path: workflows
+
+      - name: Install CMake + Ninja
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK 30.0.14904198
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "ndk;30.0.14904198"
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/30.0.14904198" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/30.0.14904198" >> "$GITHUB_ENV"
+
+      - name: Clone ics-openvpn (pinned 406ca60) with OpenVPN 2 submodules
+        run: |
+          set -euo pipefail
+          git clone https://github.com/schwabe/ics-openvpn.git ics-openvpn
+          cd ics-openvpn
+          git checkout 406ca60e28a6a927064539c32f97a0b6839f8d3f
+          git submodule update --init --depth 1 \
+            main/src/main/cpp/openvpn \
+            main/src/main/cpp/openssl \
+            main/src/main/cpp/lz4 \
+            main/src/main/cpp/fmt
+          git submodule status main/src/main/cpp/openvpn main/src/main/cpp/openssl main/src/main/cpp/lz4 main/src/main/cpp/fmt
+
+      - name: Apply Tunnelblick XOR scramble patch to OpenVPN 2 (schwabe 2.8)
+        run: |
+          set -euo pipefail
+          cd ics-openvpn/main/src/main/cpp/openvpn
+          git apply --check "$GITHUB_WORKSPACE/workflows/.github/patches/xorpatch-schwabe-2.8.patch"
+          git apply --verbose "$GITHUB_WORKSPACE/workflows/.github/patches/xorpatch-schwabe-2.8.patch"
+          grep -n '"scramble"' src/openvpn/options.c | head -3
+
+      - name: Convert openvpn target into single PIE executable libopenvpn-xor.so
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('ics-openvpn/main/src/main/cpp/CMakeLists.txt')
+          s = p.read_text()
+          old = 'add_library(openvpn SHARED ${openvpn_srcs_with_path})'
+          assert s.count(old) == 1, 'openvpn library target not found'
+          s = s.replace(old, 'add_executable(openvpn ${openvpn_srcs_with_path})\ntarget_compile_options(openvpn PRIVATE -fPIE)\ntarget_link_options(openvpn PRIVATE -fPIE -pie)')
+          old_libs = 'target_link_libraries(openvpn crypto ssl lzo lz4)'
+          assert s.count(old_libs) == 1, 'openvpn link line not found'
+          s = s.replace(old_libs, 'target_link_libraries(openvpn crypto ssl lzo lz4 dl log m)')
+          idx = s.index('add_executable(libovpnexec.so')
+          s = s[:idx] + 'set_target_properties(openvpn PROPERTIES OUTPUT_NAME "libopenvpn-xor.so")\n'
+          p.write_text(s)
+          print('Patched CMakeLists.txt for single executable libopenvpn-xor.so')
+          PY
+          tail -20 ics-openvpn/main/src/main/cpp/CMakeLists.txt
+
+      - name: Configure with NDK toolchain (arm64-v8a only, skip ovpn3/SWIG via skeleton output dir)
+        run: |
+          set -euo pipefail
+          OUT="$PWD/cmake-build/build/intermediates/cmake/skeleton/obj/arm64-v8a/"
+          cmake -S ics-openvpn/main/src/main/cpp -B cmake-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$OUT" \
+            -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$OUT"
+
+      - name: Build libopenvpn-xor.so
+        run: |
+          set -euo pipefail
+          cmake --build cmake-build --target openvpn --parallel "$(nproc)"
+
+      - name: Verify and stage
+        run: |
+          set -euo pipefail
+          BIN="cmake-build/build/intermediates/cmake/skeleton/obj/arm64-v8a/libopenvpn-xor.so"
+          test -f "$BIN"
+          mkdir -p out/artifact out/verify
+          cp "$BIN" out/artifact/libopenvpn-xor.so
+          {
+            echo "== file =="
+            file out/artifact/libopenvpn-xor.so
+            echo
+            echo "== ELF header =="
+            readelf -h out/artifact/libopenvpn-xor.so | grep -E 'Class:|Data:|Machine:|Type:'
+            echo
+            echo "== Program headers (interpreter) =="
+            readelf -l out/artifact/libopenvpn-xor.so | grep -E 'INTERP|interpreter' || true
+            echo
+            echo "== Dynamic =="
+            readelf -d out/artifact/libopenvpn-xor.so | grep -E 'NEEDED|SONAME' || true
+            echo
+            echo "== XOR scramble strings =="
+            grep -a -o "No recognized 'scramble' method" out/artifact/libopenvpn-xor.so | head -2 || true
+            echo "scramble string occurrences: $(grep -a -c 'scramble' out/artifact/libopenvpn-xor.so || true)"
+            echo
+            echo "== Version =="
+            grep -a -o 'OpenVPN [0-9][0-9A-Za-z._-]*' out/artifact/libopenvpn-xor.so | sort -u | head -5 || true
+            echo
+            echo "== Size =="
+            ls -la out/artifact/libopenvpn-xor.so
+          } | tee out/verify/verify.txt
+          readelf -h out/artifact/libopenvpn-xor.so | grep -q 'AArch64'
+          readelf -l out/artifact/libopenvpn-xor.so | grep -q '/system/bin/linker64'
+          grep -aq "No recognized 'scramble' method" out/artifact/libopenvpn-xor.so
+          sha256sum out/artifact/libopenvpn-xor.so > out/artifact/libopenvpn-xor.so.sha256
+          cat out/artifact/libopenvpn-xor.so.sha256
+
+      - name: Upload OpenVPN XOR (arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: openvpn-xor-arm64
+          path: out/
+          if-no-files-found: error
