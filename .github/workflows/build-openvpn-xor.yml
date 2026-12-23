@@ -108,6 +108,10 @@ jobs:
           test -f "$BIN"
           mkdir -p out/artifact out/verify
           cp "$BIN" out/artifact/libopenvpn-xor.so
+          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          echo "== size before strip =="; ls -la out/artifact/libopenvpn-xor.so
+          "$STRIP" --strip-unneeded out/artifact/libopenvpn-xor.so
+          echo "== size after strip =="; ls -la out/artifact/libopenvpn-xor.so
           {
             echo "== file =="
             file out/artifact/libopenvpn-xor.so
