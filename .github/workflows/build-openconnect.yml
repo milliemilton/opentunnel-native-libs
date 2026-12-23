@@ -107,9 +107,12 @@ jobs:
           } | tee out/verify/verify.txt
           for f in out/artifact/libopenconnect.so out/artifact/libstoken.so out/artifact/curl-bin; do
             readelf -h "$f" | grep -q 'AArch64'
-            readelf -l "$f" | grep -q '/system/bin/linker64'
             ! readelf -l "$f" | grep -q 'ld-linux'
           done
+          # Only executables (curl-bin) carry a PT_INTERP; shared libs (.so) are loaded by the app.
+          readelf -l out/artifact/curl-bin | grep -q '/system/bin/linker64'
+          readelf -h out/artifact/libopenconnect.so | grep -q 'DYN'
+          readelf -h out/artifact/libstoken.so | grep -q 'DYN'
           cd out/artifact
           sha256sum libopenconnect.so libstoken.so curl-bin > SHA256SUMS
           cat SHA256SUMS
