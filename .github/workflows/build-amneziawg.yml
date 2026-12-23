@@ -63,11 +63,16 @@ jobs:
           assert s2 != s, 'CMakeLists had no libwg targets'
           p.write_text(s2)
 
-          # 3) libwg-go Makefile: rename output + SONAME
+          # 3) libwg-go Makefile: rename output + SONAME, fix Go module path for socketDirectory -X
           p = Path('tunnel/tools/libwg-go/Makefile')
           s = p.read_text()
           assert 'libwg-go.so' in s, 'Makefile has no libwg-go.so'
-          p.write_text(s.replace('libwg-go.so', 'libawg-go.so'))
+          s = s.replace('libwg-go.so', 'libawg-go.so')
+          wrong = 'github.com/amnezia-vpn/amneziawg-go/ipc.socketDirectory'
+          right = 'github.com/amnezia-vpn/amneziawg-go/v3/ipc.socketDirectory'
+          assert s.count(wrong) == 1, 'socketDirectory ldflag path not found'
+          s = s.replace(wrong, right)
+          p.write_text(s)
 
           # 4) Java loader: load awg-go instead of wg-go
           p = Path('tunnel/src/main/java/org/amnezia/awg/backend/GoBackend.java')
@@ -129,6 +134,7 @@ jobs:
           test "$(find ../verify/aar/jni -mindepth 1 -maxdepth 1 -type d -printf '%f')" = "arm64-v8a"
           file ../verify/aar/jni/arm64-v8a/libawg-go.so | grep -q 'ARM aarch64'
           readelf -d ../verify/aar/jni/arm64-v8a/libawg-go.so | grep -q 'libawg-go.so'
+          grep -aq '/data/data/com.opentunnel.app/cache/amneziawg' ../verify/aar/jni/arm64-v8a/libawg-go.so
 
       - name: Upload AmneziaWG tunnel AAR (arm64)
         uses: actions/upload-artifact@v4
