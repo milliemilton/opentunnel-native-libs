@@ -1,0 +1,104 @@
+name: Build OpenConnect native libs (arm64-v8a)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-openconnect.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Install build tools (autotools + pkg-config + gettext)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake libtool pkg-config gettext m4 gperf bison flex xz-utils
+
+      - name: Set up JDK 17 (for openconnect-wrapper.jar)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK 27.2.12479018 (r27c)
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "ndk;27.2.12479018"
+          echo "OC_NDK=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Clone ics-openconnect (pinned 38925d3) with openconnect + stoken submodules
+        run: |
+          set -euo pipefail
+          git clone https://gitlab.com/openconnect/ics-openconnect.git src
+          cd src
+          git checkout 38925d3c79a25a765ac76a3a9157559246b2e74b
+          git submodule update --init --depth 1 external/openconnect external/stoken
+          git submodule status external/openconnect external/stoken
+
+      - name: Build OpenConnect + stoken + curl for arm64 only
+        run: |
+          set -euo pipefail
+          make -C src/external NDK="$OC_NDK" ARCH_LIST=arm64 install-arch-arm64 -j"$(nproc)"
+          ls -la src/app/src/main/jniLibs/arm64-v8a src/app/src/main/assets/raw/arm64-v8a
+
+      - name: Build openconnect-wrapper.jar (best effort)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq ant
+          make -C src/external openconnect-wrapper.jar
+          mkdir -p out/artifact
+          cp src/external/openconnect-wrapper.jar out/artifact/
+
+      - name: Verify and stage
+        run: |
+          set -euo pipefail
+          mkdir -p out/artifact out/verify
+          cp src/app/src/main/jniLibs/arm64-v8a/libopenconnect.so out/artifact/
+          cp src/app/src/main/jniLibs/arm64-v8a/libstoken.so out/artifact/
+          cp src/app/src/main/assets/raw/arm64-v8a/curl-bin out/artifact/
+          {
+            echo "== files =="
+            file out/artifact/* || true
+            echo
+            for f in out/artifact/libopenconnect.so out/artifact/libstoken.so out/artifact/curl-bin; do
+              echo "--- $f"
+              readelf -h "$f" | grep -E 'Class:|Machine:|Type:'
+              readelf -l "$f" | grep -E 'interpreter' || true
+              readelf -d "$f" | grep -E 'NEEDED|SONAME' || true
+            done
+            echo
+            echo "== JNI exports in libopenconnect.so =="
+            readelf --dyn-syms -W out/artifact/libopenconnect.so | grep -c 'Java_org_infradead_libopenconnect' || true
+            echo
+            echo "== curl version string =="
+            grep -a -o -m1 'curl [0-9][0-9.]*' out/artifact/curl-bin || true
+            echo
+            echo "== sizes =="
+            ls -la out/artifact/
+          } | tee out/verify/verify.txt
+          for f in out/artifact/libopenconnect.so out/artifact/libstoken.so out/artifact/curl-bin; do
+            readelf -h "$f" | grep -q 'AArch64'
+            readelf -l "$f" | grep -q '/system/bin/linker64'
+            ! readelf -l "$f" | grep -q 'ld-linux'
+          done
+          cd out/artifact
+          sha256sum libopenconnect.so libstoken.so curl-bin > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload OpenConnect (arm64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: openconnect-arm64
+          path: out/
+          if-no-files-found: error
