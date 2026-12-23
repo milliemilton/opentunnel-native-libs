@@ -50,6 +50,19 @@ jobs:
           git submodule update --init --depth 1 external/openconnect external/stoken
           git submodule status external/openconnect external/stoken
 
+      - name: Patch lz4 install dir (avoid non-root chmod of /usr/local/bin)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/external/openconnect/android/Makefile')
+          s = p.read_text()
+          old = "\t\tBUILD_SHARED=no \\\n\t\tinstall"
+          assert s.count(old) == 1, 'lz4 install rule not found'
+          p.write_text(s.replace(old, "\t\tBUILD_SHARED=no \\\n\t\tBINDIR=$(OC_SYSROOT)/bin \\\n\t\tinstall"))
+          print('Patched lz4 install: BINDIR=$(OC_SYSROOT)/bin')
+          PY
+
       - name: Build OpenConnect + stoken + curl for arm64 only
         run: |
           set -euo pipefail
